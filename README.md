@@ -127,10 +127,4 @@ Detail ada di `tests/test_matrix.md`. Ringkasnya:
 - Hanya diuji di Linux (membaca `/proc`); tidak berjalan di macOS atau Windows asli.
 - Port 8080 sudah dipakai: `serve` berhenti dengan pesan jelas. Pakai port lain dengan `LINUXOPS_URL=http://127.0.0.1:8081/ ./monitor.sh serve`, lalu pakai `LINUXOPS_URL` yang sama saat menjalankan monitor.
 
-## Anggota kelompok
-
-| Nama | NIM | Peran |
-|---|---|---|
-| (isi) | (isi) | (isi) |
-
 Kontribusi rinci: `kontribusi.md`.
