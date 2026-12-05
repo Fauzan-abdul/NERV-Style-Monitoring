@@ -1,19 +1,41 @@
-#!/bin/bash
+#!/usr/bin/env bash
 # ==========================================================
-#  LINUX SYSTEM MONITOR  //  NERV TACTICAL DISPLAY
-#  Operating Systems Project (TIK103) - Session 12
+#  LINUXOPS MONITOR  //  NERV TACTICAL DISPLAY
+#  Operating Systems Final Project (TIK103) - Session 15
 #
-#  Usage      : ./monitor_en.sh [cpu|mem|disk|all|live|help]
+#  Usage : ./monitor_en.sh [cpu|mem|disk|svc|all|live|health|serve|deps|help]
 #  Without arguments, an interactive menu opens.
-#  Log        : ~/project-monitoring/logs/monitor.log
+#  Log        : logs/monitor_YYYY-MM-DD.log (next to this script)
 # ==========================================================
 
-LOG_DIR="${LOG_DIR:-$HOME/project-monitoring/logs}"
-LOG_FILE="$LOG_DIR/monitor.log"
-BAR_COUNT=30   # number of bars (2 columns each)
+set -u
+
+# ---------- Configuration ----------
+BASE_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+LOG_DIR="${LOG_DIR:-$BASE_DIR/logs}"
+# Service URL to check; override with: LINUXOPS_URL=http://127.0.0.1:8081/ ./monitor_en.sh all
+URL="${LINUXOPS_URL:-http://127.0.0.1:8080/}"
+HC_TIMEOUT=3     # health-check timeout (seconds)
+BAR_COUNT=30     # number of bars (2 columns each)
 LINE_WIDTH=72
-# Live refresh interval in seconds; override with: LIVE_INTERVAL=3 ./monitor_en.sh live
+# Live refresh interval in seconds; override with: LIVE_INTERVAL=3
 LIVE_INTERVAL=${LIVE_INTERVAL:-1.5}
+SELF=${0##*/}
+
+# Split the URL into host and port
+_hp=${URL#*://}; _hp=${_hp%%/*}
+URL_HOST=${_hp%%:*}
+if [[ $_hp == *:* ]]; then
+  PORT=${_hp##*:}
+elif [[ $URL == https://* ]]; then
+  PORT=443
+else
+  PORT=80
+fi
+[[ $PORT =~ ^[0-9]+$ ]] || PORT=80
+# The LISTEN check only makes sense for a service on this host
+IS_LOCAL=0
+case $URL_HOST in 127.0.0.1|localhost) IS_LOCAL=1 ;; esac
 
 # Create the log directory if it does not exist
 mkdir -p "$LOG_DIR"
@@ -21,13 +43,14 @@ mkdir -p "$LOG_DIR"
 # ---------- Colors (Evangelion HUD style) ----------
 if [[ ( -t 1 || -n "${FORCE_COLOR:-}" ) && -z "${NO_COLOR:-}" ]]; then
   USE_COLOR=1
-  RED=$'\e[1;38;5;196m'   # titles / lines
-  ORG=$'\e[1;38;5;208m'   # labels
+  RED=$'\e[1;38;5;196m'   # titles / lines / DOWN status
+  ORG=$'\e[1;38;5;208m'   # labels / WARNING status
   WHT=$'\e[38;5;252m'     # values
+  TEAL=$'\e[1;38;5;79m'   # OK status
   DIM=$'\e[38;5;238m'     # empty bar segments
   RST=$'\e[0m'
 else
-  USE_COLOR=0; RED=""; ORG=""; WHT=""; DIM=""; RST=""
+  USE_COLOR=0; RED=""; ORG=""; WHT=""; TEAL=""; DIM=""; RST=""
 fi
 # Teal -> blue gradient for the bars (truecolor if supported, 256 colors otherwise)
 GRAD=(86 85 79 80 74 38 32 33 27 26 21)
@@ -82,6 +105,7 @@ bar_row() {
   printf '%s%s' "$out" "$RST"
 }
 
+# Resource status from a percentage: NOMINAL < 60%, CAUTION 60-84%, CRITICAL >= 85%
 status_text() {
   local p=$(( $1 / 10 ))
   if   (( p >= 85 )); then echo "CRITICAL"
@@ -114,15 +138,105 @@ table() {
   done
 }
 
-# One SUBJECT block (3 bar rows + 1 detail row): number, code, name, tenths of a percent, detail
+# One SUBJECT block (3 bar rows + 1 detail row): number, code, name, tenths of a percent, detail, [colored status label]
 subject() {
-  local no=$1 code=$2 name=$3 p10=$4 detail=$5
+  local no=$1 code=$2 name=$3 p10=$4 detail=$5 label=${6:-}
+  [[ -n $label ]] || label=$(status_colored "$p10")
   printf ' %sSUBJECT%s    %s\n' "$RED" "$RST" "$(bar_row 0 "$p10")"
   printf ' %s%-11s%s%s\n' "$RED" "$no" "$RST" "$(bar_row 1 "$p10")"
   printf ' %s%-11s%s%s\n' "$ORG" "$code" "$RST" "$(bar_row 2 "$p10")"
-  printf '%12s%s%5s%%%s  ' "" "$ORG" "$(fmt10 "$p10")" "$RST"
-  status_colored "$p10"
+  printf '%12s%s%5s%%%s  %s' "" "$ORG" "$(fmt10 "$p10")" "$RST" "$label"
   printf '   %s%s %s%s\n' "$WHT" "$name" "$detail" "$RST"
+}
+
+# ---------- Ports and the HTTP service ----------
+# Is TCP port $1 in LISTEN state? Read straight from /proc/net/tcp (0A = LISTEN), so it does not need ss.
+port_listening() {
+  local hex f files=()
+  hex=$(printf '%04X' "$1")
+  # only files that exist: /proc/net/tcp6 is absent when IPv6 is off, and awk would stop with an error
+  for f in /proc/net/tcp /proc/net/tcp6; do
+    [[ -r $f ]] && files+=("$f")
+  done
+  (( ${#files[@]} )) || return 1
+  awk -v p="$hex" '$4 == "0A" { n = split($2, a, ":"); if (toupper(a[n]) == p) f = 1 } END { exit !f }' "${files[@]}"
+}
+
+# List of TCP LISTEN ports. Uses ss -lnt; if ss is missing, it is read from /proc/net/tcp.
+listen_ports() {
+  if command -v ss >/dev/null 2>&1; then
+    ss -lnt
+    return 0
+  fi
+  printf '%-8s %s\n' "State" "Local Address:Port"
+  local f sl la rem st rest a p
+  for f in /proc/net/tcp /proc/net/tcp6; do
+    [[ -r $f ]] || continue
+    while read -r sl la rem st rest; do
+      [[ $st == 0A ]] || continue
+      p=$(( 16#${la##*:} ))
+      a=${la%:*}
+      if (( ${#a} == 8 )); then
+        printf '%-8s %d.%d.%d.%d:%d\n' LISTEN $((16#${a:6:2})) $((16#${a:4:2})) $((16#${a:2:2})) $((16#${a:0:2})) "$p"
+      elif [[ $a == 00000000000000000000000000000000 ]]; then
+        printf '%-8s [::]:%d\n' LISTEN "$p"
+      elif [[ $a == 00000000000000000000000001000000 ]]; then
+        printf '%-8s [::1]:%d\n' LISTEN "$p"
+      else
+        printf '%-8s [ipv6]:%d\n' LISTEN "$p"
+      fi
+    done < "$f"
+  done
+}
+
+HEALTH="DOWN"; HEALTH_MSG=""; HTTP_CODE="-"; LATENCY_MS="-"; PORT_STATE="-"
+
+# HTTP health-check: OK on HTTP 200, WARNING on any other code, DOWN when it cannot connect.
+# It never makes the script stop: a failure only becomes a status.
+health_check() {
+  local out t whole frac
+  HEALTH="DOWN"; HEALTH_MSG=""; HTTP_CODE="-"; LATENCY_MS="-"
+  if (( IS_LOCAL )); then
+    if port_listening "$PORT"; then PORT_STATE="LISTEN"; else PORT_STATE="NOT LISTENING"; fi
+  else
+    PORT_STATE="remote"
+  fi
+  if ! command -v curl >/dev/null 2>&1; then
+    HEALTH="UNKNOWN"; HEALTH_MSG="curl not available"
+    return 0
+  fi
+  if out=$(curl --noproxy '*' -sS -o /dev/null -w '%{http_code} %{time_total}' \
+        --connect-timeout 2 --max-time "$HC_TIMEOUT" "$URL" 2>/dev/null); then
+    HTTP_CODE=${out%% *}
+    t=${out##* }; t=${t/,/.}
+    whole=${t%.*}; frac=${t#*.}000000; frac=${frac:0:6}
+    LATENCY_MS=$(( 10#$whole * 1000 + 10#$frac / 1000 ))
+    HEALTH_MSG="HTTP $HTTP_CODE"
+    if [[ $HTTP_CODE == 200 ]]; then HEALTH="OK"; else HEALTH="WARNING"; fi
+  else
+    HEALTH="DOWN"; HEALTH_MSG="cannot connect"
+  fi
+}
+
+# Status line as in the course module: "STATUS: OK (HTTP 200)"
+status_line() { printf 'STATUS: %s (%s)' "$HEALTH" "$HEALTH_MSG"; }
+
+hcol() {
+  case $HEALTH in
+    OK)      printf '%s' "$TEAL" ;;
+    WARNING) printf '%s' "$ORG" ;;
+    DOWN)    printf '%s' "$RED" ;;
+    *)       printf '%s' "$DIM" ;;
+  esac
+}
+
+# The service bar = availability: OK 100%, WARNING 50%, DOWN 0%
+health_p10() {
+  case $HEALTH in
+    OK)      echo 1000 ;;
+    WARNING) echo 500 ;;
+    *)       echo 0 ;;
+  esac
 }
 
 # ---------- Data collection ----------
@@ -161,7 +275,9 @@ disk_sample() {
   DISK10=$(( ${DISK_PCT%\%} * 10 ))
 }
 
+# collect <scope>: the health-check only runs for scopes svc and all
 collect() {
+  local scope=${1:-all}
   HOST=$(hostname)
   KERNEL=$(uname -srm)
   NOW=$(date '+%Y-%m-%d %H:%M:%S')
@@ -171,16 +287,22 @@ collect() {
   cpu_sample
   mem_sample
   disk_sample
+  if [[ $scope == all || $scope == svc ]]; then health_check; fi
 }
 
 # ---------- Display ----------
 show_header() {
   hr
-  printf ' %sLINUX SYSTEM RESOURCE LEVEL%s\n' "$RED" "$RST"
+  printf ' %sLINUXOPS MONITOR :: SYSTEM RESOURCE LEVEL%s\n' "$RED" "$RST"
   printf ' '; kv "HOSTNAME" "$HOST"; printf '    '; kv "TIME" "$NOW"; printf '\n'
   printf ' '; kv "KERNEL" "$KERNEL"; printf '\n'
   printf ' '; kv "ELAPSED" "$UPTIME_P"; printf '    '
   kv "PROCESSES" "$PROCS"; printf '    '; kv "LOAD" "$LOAD"; printf '\n'
+  # In scope all, the service status is also summarized in the header so it stays visible on small terminals (live mode)
+  if [[ ${1:-} == all ]]; then
+    printf ' %sSERVICE%s %s%s%s  %s%s:%s  %s  %s%s\n' "$ORG" "$RST" "$(hcol)" "$HEALTH" "$RST" \
+      "$WHT" "$URL_HOST" "$PORT" "$HEALTH_MSG" "$PORT_STATE" "$RST"
+  fi
   hr
   printf '%s%12s%-14s%-15s%-14s%-13s%s%s\n' "$DIM" "" 0 25 50 75 100 "$RST"
 }
@@ -188,6 +310,11 @@ show_header() {
 sub_cpu()  { subject 00 "FIRST .C"  "CPU"    "$CPU10"  "${CPU_CORES} core   load $LOAD"; }
 sub_mem()  { subject 01 "THIRD .C"  "MEMORY" "$MEM10"  "${MEM_USED_MB} MB / ${MEM_TOTAL_MB} MB"; }
 sub_disk() { subject 02 "SECOND .C" "DISK /" "$DISK10" "${DISK_USED} / ${DISK_SIZE}  (free ${DISK_AVAIL})"; }
+sub_svc() {
+  local d="${URL_HOST}:${PORT}  ${HEALTH_MSG}  ${PORT_STATE}"
+  [[ $LATENCY_MS == - ]] || d+="  ${LATENCY_MS} ms"
+  subject 03 "FOURTH .C" "SERVICE" "$(health_p10)" "$d" "$(hcol)$HEALTH$RST"
+}
 
 det_cpu() {
   section "TOP 5 PROCESSES BY CPU"
@@ -201,54 +328,79 @@ det_disk() {
   section "ALL FILESYSTEMS  (df -h)"
   df -h | table
 }
+det_svc() {
+  local how="/proc/net/tcp"
+  command -v ss >/dev/null 2>&1 && how="ss -lnt"
+  section "LOCAL HTTP SERVICE  (curl health-check)"
+  printf ' '; kv "URL" "$URL"; printf '    '; kv "PORT" "$PORT ($PORT_STATE)"; printf '\n'
+  printf ' %s%s%s\n' "$(hcol)" "$(status_line)" "$RST"
+  echo
+  section "TCP LISTEN PORTS  ($how)"
+  listen_ports | head -n 12 | table
+}
+
+log_file() { printf '%s/monitor_%s.log' "$LOG_DIR" "$(date +%F)"; }
 
 write_log() {
-  local scope=$1 ts
+  local scope=$1 ts logfile
   ts=$(date '+%Y-%m-%d %H:%M:%S')
+  logfile=$(log_file)
   {
-    echo "===== MONITORING [$scope] ====="
-    echo "HOSTNAME=$HOST KERNEL=\"$KERNEL\""
-    echo "UPTIME=\"$UPTIME_P\" PROCESSES=$PROCS LOAD=\"$LOAD\""
-    echo "CPU=$(fmt10 "$CPU10")% [$(status_text "$CPU10")] MEM=$(fmt10 "$MEM10")% [$(status_text "$MEM10")] (${MEM_USED_MB}MB/${MEM_TOTAL_MB}MB) DISK=${DISK_PCT} [$(status_text "$DISK10")] (${DISK_USED}/${DISK_SIZE})"
-    if [[ $scope == cpu || $scope == all ]]; then
-      echo "-- TOP 5 CPU --"
-      ps -eo pid,comm,%cpu,%mem --sort=-%cpu | head -n 6
-    fi
+    echo "=== $(date '+%F %T %Z')  [$scope] ==="
+    echo "[Host] $HOST"
+    echo "[Kernel] $KERNEL"
+    echo "[System load] $UPTIME_P ; load $LOAD ; processes $PROCS"
+    echo "[Summary] CPU=$(fmt10 "$CPU10")% [$(status_text "$CPU10")] MEM=$(fmt10 "$MEM10")% [$(status_text "$MEM10")] (${MEM_USED_MB}MB/${MEM_TOTAL_MB}MB) DISK=${DISK_PCT} [$(status_text "$DISK10")] (${DISK_USED}/${DISK_SIZE})"
     if [[ $scope == mem || $scope == all ]]; then
-      echo "-- MEMORY --"
+      echo "[Memory]"
       free -h
     fi
     if [[ $scope == disk || $scope == all ]]; then
-      echo "-- DISK (ALL FILESYSTEMS) --"
+      echo "[Project storage]"
+      df -h "$BASE_DIR"
+      echo "[All filesystems]"
       df -h
     fi
-  } | sed "s/^/[$ts] /" >> "$LOG_FILE"
-  echo >> "$LOG_FILE"
+    if [[ $scope == svc || $scope == all ]]; then
+      echo "[TCP LISTEN ports]"
+      listen_ports | head -n 12
+    fi
+    if [[ $scope == cpu || $scope == all ]]; then
+      echo "[Top 5 processes by CPU]"
+      ps -eo pid,comm,%cpu,%mem --sort=-%cpu | head -n 6
+    fi
+    if [[ $scope == svc || $scope == all ]]; then
+      echo "[HTTP health-check] URL=$URL PORT=$PORT ($PORT_STATE)"
+      status_line; echo
+    fi
+  } | sed "s/^/[$ts] /" >> "$logfile"
+  echo >> "$logfile"
 }
 
 # Draw one full screen (does not collect data)
 render_scope() {
   local scope=$1
-  show_header
+  show_header "$scope"
   case $scope in
     cpu)  sub_cpu;  echo; det_cpu ;;
     mem)  sub_mem;  echo; det_mem ;;
     disk) sub_disk; echo; det_disk ;;
+    svc)  sub_svc;  echo; det_svc ;;
     all)
-      sub_cpu; echo; sub_mem; echo; sub_disk; echo
-      det_cpu; echo; det_mem; echo; det_disk ;;
+      sub_cpu; echo; sub_mem; echo; sub_disk; echo; sub_svc; echo
+      det_cpu; echo; det_svc; echo; det_mem; echo; det_disk ;;
   esac
   hr
 }
 
-# run_scope <cpu|mem|disk|all> [save_log: 1|0]
+# run_scope <cpu|mem|disk|svc|all> [save_log: 1|0]
 run_scope() {
   local scope=$1 dolog=${2:-1}
-  collect
+  collect "$scope"
   render_scope "$scope"
   if (( dolog )); then
     write_log "$scope"
-    printf ' %sLOG SAVED%s %s%s%s\n' "$ORG" "$RST" "$WHT" "$LOG_FILE" "$RST"
+    printf ' %sLOG SAVED%s %s%s%s\n' "$ORG" "$RST" "$WHT" "$(log_file)" "$RST"
   fi
 }
 
@@ -267,7 +419,7 @@ live() {
     trap cleanup EXIT
     trap 'exit 0' INT TERM
     LIVE_MODE=1
-    collect                                   # first sample BEFORE switching screens
+    collect all                               # first sample BEFORE switching screens
     printf '\e[?1049h\e[?25l\e[?7l\e[2J'
     while true; do
       rows=$(tput lines 2>/dev/null || echo 40)
@@ -276,10 +428,67 @@ live() {
       out=$( { printf '%s\n' "$frame" | head -n $(( rows - 2 )); printf '%s\n' "$hint"; } | sed $'s/$/\e[K/' )
       printf '\e[H%s\e[J' "$out"
       sleep "$LIVE_INTERVAL"
-      collect                                 # next frame's data, drawn only when ready
+      collect all                             # next frame's data, drawn only when ready
     done
   )
   trap - INT
+}
+
+# ---------- Extra commands ----------
+# health: one check, print one line, write it to the log. Exit code: 0=OK, 1=WARNING, 2=DOWN, 3=UNKNOWN
+cmd_health() {
+  health_check
+  printf '%s%s%s\n' "$(hcol)" "$(status_line)" "$RST"
+  printf '[%s] %s  URL=%s\n' "$(date '+%F %T')" "$(status_line)" "$URL" >> "$(log_file)"
+  case $HEALTH in
+    OK)      return 0 ;;
+    WARNING) return 1 ;;
+    DOWN)    return 2 ;;
+    *)       return 3 ;;
+  esac
+}
+
+# serve: start the local HTTP server (127.0.0.1 only) from the site/ folder. Stop it with Ctrl+C.
+cmd_serve() {
+  if ! command -v python3 >/dev/null 2>&1; then
+    echo "python3 is not available; the server cannot be started." >&2
+    return 1
+  fi
+  if port_listening "$PORT"; then
+    echo "Port $PORT is already in use. Pick another one, e.g.: LINUXOPS_URL=http://127.0.0.1:8081/ ./$SELF serve" >&2
+    return 1
+  fi
+  mkdir -p "$BASE_DIR/site"
+  if [[ ! -f $BASE_DIR/site/index.html ]]; then
+    cat > "$BASE_DIR/site/index.html" <<'HTML'
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>LinuxOps 15</title></head>
+<body><h1>LinuxOps Project</h1><p>Local HTTP server is running.</p></body>
+</html>
+HTML
+  fi
+  echo "Local HTTP server: http://127.0.0.1:$PORT/  (Ctrl+C to stop)"
+  exec python3 -m http.server "$PORT" --bind 127.0.0.1 --directory "$BASE_DIR/site"
+}
+
+# deps: check the commands this tool needs
+cmd_deps() {
+  local c note
+  section "COMMAND AVAILABILITY"
+  for c in ps free df uptime hostname curl ss python3; do
+    case $c in
+      curl)    note="HTTP health-check" ;;
+      ss)      note="port list; falls back to /proc/net/tcp when missing" ;;
+      python3) note="the serve command (local HTTP server)" ;;
+      *)       note="required" ;;
+    esac
+    if command -v "$c" >/dev/null 2>&1; then
+      printf ' %s%-9s%s %s%-11s%s %s\n' "$ORG" "$c" "$RST" "$TEAL" "OK" "$RST" "$note"
+    else
+      printf ' %s%-9s%s %s%-11s%s %s\n' "$ORG" "$c" "$RST" "$RED" "MISSING" "$RST" "$note"
+    fi
+  done
 }
 
 menu() {
@@ -287,14 +496,15 @@ menu() {
   while true; do
     clear 2>/dev/null
     hr
-    printf ' %sNERV // LINUX SYSTEM MONITOR%s\n' "$RED" "$RST"
+    printf ' %sNERV // LINUXOPS MONITOR%s\n' "$RED" "$RST"
     hr
-    printf ' %s[1]%s SUBJECT 00 :: CPU & processes\n'   "$ORG" "$RST"
-    printf ' %s[2]%s SUBJECT 01 :: Memory\n'          "$ORG" "$RST"
-    printf ' %s[3]%s SUBJECT 02 :: Disk\n'            "$ORG" "$RST"
-    printf ' %s[4]%s All subjects\n'                 "$ORG" "$RST"
-    printf ' %s[5]%s Live mode (auto refresh)\n' "$ORG" "$RST"
-    printf ' %s[0]%s Exit\n'                        "$ORG" "$RST"
+    printf ' %s[1]%s SUBJECT 00 :: CPU & processes\n'  "$ORG" "$RST"
+    printf ' %s[2]%s SUBJECT 01 :: Memory\n'                 "$ORG" "$RST"
+    printf ' %s[3]%s SUBJECT 02 :: Disk\n'                             "$ORG" "$RST"
+    printf ' %s[4]%s SUBJECT 03 :: HTTP service & ports\n' "$ORG" "$RST"
+    printf ' %s[5]%s All subjects\n'                  "$ORG" "$RST"
+    printf ' %s[6]%s Live mode (auto refresh)\n' "$ORG" "$RST"
+    printf ' %s[0]%s Exit\n'                                 "$ORG" "$RST"
     hr
     printf ' %sSELECT >%s ' "$RED" "$RST"
     read -r choice || break
@@ -302,8 +512,9 @@ menu() {
       1) clear 2>/dev/null; run_scope cpu ;;
       2) clear 2>/dev/null; run_scope mem ;;
       3) clear 2>/dev/null; run_scope disk ;;
-      4) clear 2>/dev/null; run_scope all ;;
-      5) live; continue ;;
+      4) clear 2>/dev/null; run_scope svc ;;
+      5) clear 2>/dev/null; run_scope all ;;
+      6) live; continue ;;
       0|q|Q) echo " MAGI SYSTEM DISCONNECTED."; break ;;
       *) echo " Invalid choice."; sleep 1; continue ;;
     esac
@@ -313,30 +524,40 @@ menu() {
 }
 
 usage() {
-  cat <<'EOF'
-Linux System Monitor - NERV edition
+  cat <<EOF
+LinuxOps Monitor - NERV edition
 
-Usage: ./monitor_en.sh [command]
+Usage: ./$SELF [command]
 
   (empty)    interactive menu
   cpu        CPU monitoring + top 5 processes
   mem        memory monitoring
   disk       disk monitoring (all filesystems)
+  svc        HTTP service: health-check + TCP LISTEN ports
   all        everything at once
   live       live view (Ctrl+C to stop)
+  health     check the service once; exit code 0=OK 1=WARNING 2=DOWN 3=UNKNOWN
+  serve      start the local HTTP server on 127.0.0.1 from the site/ folder
+  deps       check the required commands
   help       this help
 
 Optional variables:
-  NO_COLOR=1     disable colors
-  FORCE_COLOR=1  force colors (e.g. when output is piped)
-  LOG_DIR=path   change the log directory
+  LINUXOPS_URL=url   address to check (default http://127.0.0.1:8080/)
+  LOG_DIR=path       change the log directory (default: logs/ next to the script)
+  LIVE_INTERVAL=n    seconds between live refreshes (default 1.5)
+  NO_COLOR=1         disable colors
+  FORCE_COLOR=1      force colors (e.g. when output is piped)
 EOF
 }
 
 case "${1:-menu}" in
-  cpu|mem|disk|all) run_scope "$1" ;;
-  live)             live ;;
-  menu)             menu ;;
-  help|-h|--help)   usage ;;
-  *)                usage; exit 1 ;;
+  cpu|mem|disk|svc|all) run_scope "$1" ;;
+  live)                 live ;;
+  health)               cmd_health; exit $? ;;
+  serve)                cmd_serve; exit $? ;;
+  deps)                 cmd_deps ;;
+  menu)                 menu ;;
+  help|-h|--help)       usage ;;
+  *)                    usage; exit 1 ;;
 esac
+    
